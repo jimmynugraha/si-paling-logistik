@@ -3054,6 +3054,22 @@
       return list;
     }
 
+    const profilingPhotoCache = {};
+
+    function saveProfilingPhotoToCloud(ticketId, snPhotoDataUrl) {
+      if (!ticketId || !snPhotoDataUrl) return;
+      profilingPhotoCache[ticketId] = snPhotoDataUrl;
+      if (!db) return;
+      try {
+        db.collection('profiling_photos').doc(String(ticketId)).set({
+          snPhoto: snPhotoDataUrl,
+          updatedAt: Date.now()
+        }).catch(err => console.warn('Sync profiling photo warning:', err));
+      } catch (e) {
+        console.warn('Firestore profiling photo error:', e);
+      }
+    }
+
     function syncToCloud(docKey, dataArrayOrObj) {
       if (isReadOnlyViewer()) return;
       const localMap = {
@@ -3070,17 +3086,36 @@
         app_movement_dropdowns: 'spl_movement_dropdowns',
         app_bast_history: 'spl_bast'
       };
+
+      let payloadData = dataArrayOrObj;
+      if (docKey === 'app_profiling_bni' && Array.isArray(dataArrayOrObj)) {
+        payloadData = dataArrayOrObj.map(item => {
+          if (!item || typeof item !== 'object') return item;
+          const hasPhoto = Boolean(item.snPhoto || item.hasSnPhoto || profilingPhotoCache[item.id]);
+          if (item.snPhoto && item.id) {
+            if (!profilingPhotoCache[item.id]) {
+              saveProfilingPhotoToCloud(item.id, item.snPhoto);
+            }
+          }
+          if ('snPhoto' in item) {
+            const { snPhoto, ...rest } = item;
+            return { ...rest, hasSnPhoto: hasPhoto };
+          }
+          return hasPhoto && !item.hasSnPhoto ? { ...item, hasSnPhoto: true } : item;
+        });
+      }
+
       if (localMap[docKey]) {
-        saveLocal(localMap[docKey], dataArrayOrObj);
-        if (docKey === 'app_system_users' && Array.isArray(dataArrayOrObj) && dataArrayOrObj.length > 0) {
-          saveLocal('spl_backup_users', dataArrayOrObj);
+        saveLocal(localMap[docKey], payloadData);
+        if (docKey === 'app_system_users' && Array.isArray(payloadData) && payloadData.length > 0) {
+          saveLocal('spl_backup_users', payloadData);
         }
       }
 
       if (!db) return;
       try {
         db.collection('app_data').doc(docKey).set({
-          payload: JSON.stringify(dataArrayOrObj),
+          payload: JSON.stringify(payloadData),
           updatedAt: Date.now()
         }).catch(err => console.warn("Sync cloud warning:", err));
       } catch (e) {
@@ -5742,7 +5777,7 @@
 
       const processLoadedImage = (img, cleanupFn) => {
         try {
-          const maxDim = 900;
+          const maxDim = 760;
           let w = img.naturalWidth || img.width || 800;
           let h = img.naturalHeight || img.height || 600;
           if (w > maxDim || h > maxDim) {
@@ -5759,7 +5794,7 @@
           canvas.height = h;
           const ctx = canvas.getContext('2d');
           ctx.drawImage(img, 0, 0, w, h);
-          const compressed = canvas.toDataURL('image/jpeg', 0.68);
+          const compressed = canvas.toDataURL('image/jpeg', 0.62);
           pendingProfilingSnPhotoDataUrl = compressed;
 
           const previewImg = document.getElementById('profSnPhotoPreviewImg');
@@ -5823,14 +5858,54 @@
       document.getElementById('profSnPhotoDropBox')?.classList.remove('hidden');
     }
 
-    function openProfilingSnPhotoModal(ticketId) {
+    async function openProfilingSnPhotoModal(ticketId) {
       const ticket = profilingHistory.find(p => p.id === ticketId);
-      if (!ticket || !ticket.snPhoto) return;
+      if (!ticket) return;
       const subEl = document.getElementById('profSnPhotoViewerSubtitle');
       const imgEl = document.getElementById('profSnPhotoViewerImg');
-      if (subEl) subEl.textContent = `${ticket.id} • TID: ${ticket.tid} • SN: ${ticket.snBaru || '-'}`;
-      if (imgEl) imgEl.src = ticket.snPhoto;
-      document.getElementById('profSnPhotoViewerModal')?.classList.remove('hidden');
+      const modalEl = document.getElementById('profSnPhotoViewerModal');
+      if (!modalEl) return;
+
+      const baseLabel = `${ticket.id} • TID: ${ticket.tid} • SN: ${ticket.snBaru || '-'}`;
+      const cachedPhoto = ticket.snPhoto || profilingPhotoCache[ticketId];
+      if (cachedPhoto) {
+        if (subEl) subEl.textContent = baseLabel;
+        if (imgEl) {
+          imgEl.src = cachedPhoto;
+          imgEl.classList.remove('hidden');
+        }
+        modalEl.classList.remove('hidden');
+        return;
+      }
+
+      if (subEl) subEl.textContent = `${baseLabel} (Memuat foto...)`;
+      if (imgEl) {
+        imgEl.src = '';
+        imgEl.classList.add('hidden');
+      }
+      modalEl.classList.remove('hidden');
+
+      if (!db) {
+        if (subEl) subEl.textContent = `${baseLabel} — Foto tidak tersedia di mode lokal.`;
+        return;
+      }
+      try {
+        const snap = await db.collection('profiling_photos').doc(String(ticketId)).get();
+        const photoUrl = snap.exists ? snap.data()?.snPhoto : '';
+        if (photoUrl) {
+          profilingPhotoCache[ticketId] = photoUrl;
+          if (subEl) subEl.textContent = baseLabel;
+          if (imgEl) {
+            imgEl.src = photoUrl;
+            imgEl.classList.remove('hidden');
+          }
+        } else if (subEl) {
+          subEl.textContent = `${baseLabel} — Foto tidak ditemukan.`;
+        }
+      } catch (err) {
+        console.warn('Load profiling photo error:', err);
+        if (subEl) subEl.textContent = `${baseLabel} — Gagal memuat foto.`;
+      }
     }
 
     function closeProfilingSnPhotoModal() {
@@ -5874,7 +5949,7 @@
         snBaru,
         iccidBaru,
         apn,
-        snPhoto: pendingProfilingSnPhotoDataUrl,
+        hasSnPhoto: true,
         officeResponse: '',
         status: 'Proses',
         timestamp: ts,
@@ -5888,6 +5963,7 @@
         ]
       };
 
+      saveProfilingPhotoToCloud(id, pendingProfilingSnPhotoDataUrl);
       profilingHistory.unshift(entry);
       syncToCloud('app_profiling_bni', profilingHistory);
 
@@ -6038,7 +6114,7 @@
               <div class="font-mono text-[11px] text-slate-700">SN: <strong>${escapeHtml(snText)}</strong></div>
               <div class="font-mono text-[11px] text-slate-700">ICCID: <strong>${escapeHtml(iccidText)}</strong></div>
               <div class="text-[10px] font-bold text-slate-500 mt-0.5">${escapeHtml(apnText)}</div>
-              ${p.snPhoto ? `
+              ${(p.snPhoto || p.hasSnPhoto) ? `
                 <button type="button" onclick="openProfilingSnPhotoModal('${p.id}')" class="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 hover:bg-blue-100 text-blue-700 text-[10px] font-bold transition">
                   <i class="fa-solid fa-image"></i> Lihat Foto SN
                 </button>
